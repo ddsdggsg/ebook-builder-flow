@@ -1,0 +1,92 @@
+name: Build Kindle HTML
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Markdown converter
+        run: python -m pip install Markdown
+
+      - name: Install Pandoc and Calibre
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pandoc calibre
+          pandoc --version
+          ebook-convert --version
+
+      - name: Build single-file HTML
+        run: python tools/build_kindle_html.py
+
+      - name: Convert HTML to EPUB and AZW3
+        env:
+          BOOK_NAME: ${{ github.event.repository.name }}
+        run: |
+          cat > kindle.css <<'EOF'
+          body { font-family: serif; line-height: 1.6; max-width: 40em; margin: 0 auto; padding: 0 1em; }
+          h1 { page-break-before: always; }
+          h1.title { page-break-before: avoid; }
+          h1, h2, h3 { page-break-after: avoid; }
+          pre, pre code {
+            white-space: pre-wrap !important;
+            word-wrap: break-word !important;
+            overflow-wrap: anywhere !important;
+            word-break: break-all !important;
+          }
+          pre { font-size: 0.85em; border-left: 3px solid #999; padding-left: 0.6em; max-width: 100%; box-sizing: border-box; }
+          img { max-width: 100%; height: auto; }
+          table { border-collapse: collapse; }
+          th, td { border: 1px solid #888; padding: 0.2em 0.4em; }
+          blockquote { border-left: 3px solid #999; margin-left: 0; padding-left: 1em; color: #444; }
+          EOF
+
+          HTML_PATH="dist/$BOOK_NAME-kindle.html"
+          EPUB_PATH="dist/$BOOK_NAME-kindle.epub"
+          AZW3_PATH="dist/$BOOK_NAME-kindle.azw3"
+
+          pandoc "$HTML_PATH" \
+            --from=html \
+            --to=epub3 \
+            --metadata title="$BOOK_NAME" \
+            --metadata lang=zh-CN \
+            --toc \
+            --toc-depth=2 \
+            --css=kindle.css \
+            -o "$EPUB_PATH"
+          ebook-convert "$EPUB_PATH" "$AZW3_PATH"
+
+      - name: Upload Kindle books
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event.repository.name }}-kindle-books
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish Kindle books to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOOK_NAME: ${{ github.event.repository.name }}
+        run: |
+          TAG="kindle-html-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" \
+            "dist/$BOOK_NAME-kindle.html" \
+            "dist/$BOOK_NAME-kindle.epub" \
+            "dist/$BOOK_NAME-kindle.azw3" \
+            --title "$BOOK_NAME - Kindle ${GITHUB_RUN_NUMBER}" \
+            --notes "由 GitHub Actions 自动生成。源码提交：${GITHUB_SHA}" \
+            --target "$GITHUB_SHA"

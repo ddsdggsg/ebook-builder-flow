@@ -1,0 +1,168 @@
+name: Build Kindle book
+
+on:
+  workflow_dispatch:
+    inputs:
+      book_title:
+        description: "书名；留空时从 README.md 的一级标题读取"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Determine book title and filename
+        id: book
+        env:
+          BOOK_TITLE_INPUT: ${{ inputs.book_title }}
+        run: |
+          BOOK_SLUG="${GITHUB_REPOSITORY##*/}"
+          BOOK_TITLE="${BOOK_TITLE_INPUT//$'\r'/}"
+          BOOK_TITLE="${BOOK_TITLE%%$'\n'*}"
+          if [ -z "$BOOK_TITLE" ] && [ -f README.md ]; then
+            BOOK_TITLE=$(awk '/^# +/ { sub(/^# +/, ""); print; exit }' README.md)
+          fi
+          if [ -z "$BOOK_TITLE" ]; then
+            BOOK_TITLE="$BOOK_SLUG"
+          fi
+          printf 'slug=%s\n' "$BOOK_SLUG" >> "$GITHUB_OUTPUT"
+          printf 'title=%s\n' "$BOOK_TITLE" >> "$GITHUB_OUTPUT"
+
+      - name: Install Pandoc and Calibre
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pandoc calibre
+          pandoc --version
+          ebook-convert --version
+
+      - name: Write Kindle CSS and filter
+        run: |
+          cat > kindle.css <<'EOF'
+          body { font-family: serif; line-height: 1.6; max-width: 40em; margin: 0 auto; padding: 0 1em; }
+          h1 { page-break-before: always; }
+          h1.title { page-break-before: avoid; }
+          h1, h2, h3 { page-break-after: avoid; }
+          pre, pre code { white-space: pre-wrap; word-wrap: break-word; }
+          pre { font-size: 0.85em; border-left: 3px solid #999; padding-left: 0.6em; }
+          img { max-width: 100%; height: auto; }
+          table { border-collapse: collapse; }
+          th, td { border: 1px solid #888; padding: 0.2em 0.4em; }
+          blockquote { border-left: 3px solid #999; margin-left: 0; padding-left: 1em; color: #444; }
+          EOF
+
+          cat > kindle.lua <<'EOF'
+          -- Drop online badges and unwrap repo-relative links that cannot work offline.
+          local badge_patterns = { "shields%.io", "colab%-badge", "badge%.svg" }
+
+          local function has_badge(text)
+            for _, p in ipairs(badge_patterns) do
+              if text:find(p) then return true end
+            end
+            return false
+          end
+
+          function Image(el)
+            if has_badge(el.src) then return {} end
+          end
+
+          function RawInline(el)
+            if el.format:match("html") and has_badge(el.text) then return {} end
+          end
+
+          function RawBlock(el)
+            if el.format:match("html") and has_badge(el.text) then return {} end
+          end
+
+          function Link(el)
+            local t = el.target
+            if t:sub(1, 1) == "#" or t:match("^%a[%w+.%-]*:") then return nil end
+            return el.content
+          end
+          EOF
+
+      - name: Build HTML and EPUB
+        env:
+          BOOK_TITLE: ${{ steps.book.outputs.title }}
+          BOOK_SLUG: ${{ steps.book.outputs.slug }}
+        run: |
+          shopt -s nullglob
+          mkdir -p "$GITHUB_WORKSPACE/out"
+
+          candidates=(
+            README.md
+            chapters/*.md
+            fine-tuning/README.md
+            fine-tuning/[0-9]*.md
+            "explanations and examples WIP"/*.md
+            chinese/README.md
+          )
+          files=()
+          for f in "${candidates[@]}"; do
+            if [ -f "$f" ]; then files+=("$f"); fi
+          done
+          if [ ${#files[@]} -eq 0 ]; then echo "No Markdown files found"; exit 1; fi
+
+          printf '%s\n' "${files[@]}" | sort > "$RUNNER_TEMP/included.txt"
+          git -c core.quotepath=off ls-files '*.md' | grep -vx 'CONTRIBUTING.md' | sort > "$RUNNER_TEMP/all.txt"
+          missing=$(comm -13 "$RUNNER_TEMP/included.txt" "$RUNNER_TEMP/all.txt")
+
+          common=(
+            --from=gfm
+            --file-scope
+            --toc --toc-depth=2
+            --no-highlight
+            --metadata title="$BOOK_TITLE"
+            --metadata lang=zh-CN
+            --lua-filter="$GITHUB_WORKSPACE/kindle.lua"
+            --css="$GITHUB_WORKSPACE/kindle.css"
+            --resource-path=".:chapters:fine-tuning:chinese:notebooks:explanations and examples WIP"
+          )
+
+          pandoc "${files[@]}" "${common[@]}" --standalone --embed-resources \
+            -o "$GITHUB_WORKSPACE/out/$BOOK_SLUG.html"
+          pandoc "${files[@]}" "${common[@]}" \
+            -o "$GITHUB_WORKSPACE/out/$BOOK_SLUG.epub"
+          ebook-convert "$GITHUB_WORKSPACE/out/$BOOK_SLUG.epub" \
+            "$GITHUB_WORKSPACE/out/$BOOK_SLUG.azw3"
+
+          {
+            echo "### Kindle 构建结果：$BOOK_TITLE"
+            echo "- 收录 Markdown：${#files[@]} / $(wc -l < "$RUNNER_TEMP/all.txt")"
+            echo "- HTML（未压缩）：$(du -h "$GITHUB_WORKSPACE/out/$BOOK_SLUG.html" | cut -f1)"
+            echo "- EPUB：$(du -h "$GITHUB_WORKSPACE/out/$BOOK_SLUG.epub" | cut -f1)"
+            echo "- AZW3：$(du -h "$GITHUB_WORKSPACE/out/$BOOK_SLUG.azw3" | cut -f1)"
+            if [ -n "$missing" ]; then
+              echo "- 未收录："
+              echo "$missing" | sed 's/^/  - /'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: kindle-book-${{ steps.book.outputs.slug }}
+          path: out/
+          if-no-files-found: error
+
+      - name: Publish book files to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOOK_TITLE: ${{ steps.book.outputs.title }}
+          BOOK_SLUG: ${{ steps.book.outputs.slug }}
+        run: |
+          TAG="kindle-book-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" \
+            "out/$BOOK_SLUG.html" \
+            "out/$BOOK_SLUG.epub" \
+            "out/$BOOK_SLUG.azw3" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$BOOK_TITLE - Kindle ${GITHUB_RUN_NUMBER}" \
+            --notes "由 GitHub Actions 自动生成。书名：${BOOK_TITLE}。源码提交：${GITHUB_SHA}" \
+            --target "$GITHUB_SHA"
